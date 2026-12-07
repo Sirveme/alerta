@@ -59,6 +59,9 @@ import gcs
 
 # El scraper validado (Playwright puro). Ajustar al nombre real del archivo.
 import scraper_sunat_playwgth as scraper
+# Runner que corre el scraper en un SUBPROCESO matable por timeout (el SO mata
+# Chromium y sus hilos). Importarlo NO importa Playwright (eso pasa en el hijo).
+import scrape_runner
 import scraper_sunafil   # lector de la casilla SUNAFIL (SUNAFIL-1)
 import scraper_sunat_declaraciones as scraper_decl  # diag Declaraciones y Pagos
 import ingesta_declaraciones as ingesta_decl        # CARGA (escribe en BD)
@@ -69,6 +72,11 @@ TZ_LIMA = ZoneInfo("America/Lima")
 # NO aplica al botón "Actualizar ahora" del contador, que usa forzar=True
 # y scrapea siempre, sin importar este valor.
 FRESCURA_HORAS_DEFAULT = 3
+
+# Timeout DURO por scrapeo (cada fase Playwright de un RUC). Al vencer, el
+# subproceso —con Chromium— se mata por grupo (ver scrape_runner). Es el corte
+# AUTORITATIVO; el wait_for del worker queda como guarda secundaria.
+SCRAPE_TIMEOUT_SEG = int(os.getenv("WORKER_SCRAPE_TIMEOUT_SEG", "180"))
 
 
 try:
@@ -92,44 +100,50 @@ async def _contribuyentes_a_scrapear(session, ruc_filtro: str | None):
     return list(await session.scalars(q))
 
 
+def _cfg_kwargs(ruc: str, usuario_sol: str, clave_sol: str) -> dict:
+    """Args de SunatConfig que arma el subproceso (headless en servidor)."""
+    return {"ruc": ruc, "usuario_sol": usuario_sol,
+            "clave_sol": clave_sol, "headless": True}
+
+
 def _scrapear_sync(ruc: str, usuario_sol: str, clave_sol: str,
                    conocidos: set | None = None,
                    anio_desde: int | None = None,
                    solo_censo: bool = False,
                    backfill: bool = False) -> dict:
-    """Llama al scraper Playwright (sync) con las credenciales descifradas.
+    """Corre el scraper Playwright en un SUBPROCESO matable (no en este proceso).
     conocidos (zAlerta-46): set de cod_mensaje ya en BD → lectura incremental.
     anio_desde (zAlerta-72): año más antiguo de deuda a descargar (por buzón).
     solo_censo (Tandas CCPL): lista y cuenta por año SIN descargar nada.
     backfill (zAlerta-84): baja el histórico pendiente (sin filtro de año)."""
-    cfg = scraper.SunatConfig(
-        ruc=ruc, usuario_sol=usuario_sol, clave_sol=clave_sol,
-        headless=True,
-    )
-    return scraper.scrapear_ruc(cfg, conocidos=conocidos, anio_desde=anio_desde,
-                                solo_censo=solo_censo, backfill=backfill)
+    return scrape_runner.ejecutar_scrapeo(
+        _cfg_kwargs(ruc, usuario_sol, clave_sol),
+        {"conocidos": conocidos, "anio_desde": anio_desde,
+         "solo_censo": solo_censo, "backfill": backfill},
+        timeout=SCRAPE_TIMEOUT_SEG, label=ruc)
 
 
 def _genhtml_sync(ruc: str, usuario_sol: str, clave_sol: str, pend: list) -> dict:
     """Login + captura genhtml (cuerpo + PDF) de la lista `pend` (zAlerta-94)."""
-    cfg = scraper.SunatConfig(ruc=ruc, usuario_sol=usuario_sol,
-                              clave_sol=clave_sol, headless=True)
-    return scraper.scrapear_ruc(cfg, genhtml_pend=pend)
+    return scrape_runner.ejecutar_scrapeo(
+        _cfg_kwargs(ruc, usuario_sol, clave_sol), {"genhtml_pend": pend},
+        timeout=SCRAPE_TIMEOUT_SEG, label=ruc)
 
 
 def _pdf_sync(ruc: str, usuario_sol: str, clave_sol: str, pend: list) -> dict:
     """Login + captura GENERAL de PDF por id_archivo de la lista (zAlerta-95)."""
-    cfg = scraper.SunatConfig(ruc=ruc, usuario_sol=usuario_sol,
-                              clave_sol=clave_sol, headless=True)
-    return scraper.scrapear_ruc(cfg, pdf_pend=pend)
+    return scrape_runner.ejecutar_scrapeo(
+        _cfg_kwargs(ruc, usuario_sol, clave_sol), {"pdf_pend": pend},
+        timeout=SCRAPE_TIMEOUT_SEG, label=ruc)
 
 
 def _ceros_sync(ruc: str, usuario_sol: str, clave_sol: str, pend: list,
                 diag: bool = False) -> dict:
     """Login + captura de adjuntos codArchivo=0 por nombre (zAlerta-96)."""
-    cfg = scraper.SunatConfig(ruc=ruc, usuario_sol=usuario_sol,
-                              clave_sol=clave_sol, headless=True)
-    return scraper.scrapear_ruc(cfg, ceros_pend=pend, ceros_diag=diag)
+    return scrape_runner.ejecutar_scrapeo(
+        _cfg_kwargs(ruc, usuario_sol, clave_sol),
+        {"ceros_pend": pend, "ceros_diag": diag},
+        timeout=SCRAPE_TIMEOUT_SEG, label=ruc)
 
 
 def _ceros_de(raw_detalle) -> list:

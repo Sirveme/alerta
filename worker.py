@@ -32,6 +32,8 @@ import json
 import os
 import threading
 from collections import defaultdict
+
+import recursos   # lectura de RAM del contenedor (cgroup), best-effort
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -63,7 +65,7 @@ _DEUDA_TIPOS = {TipoDocumento.ORDEN_PAGO, TipoDocumento.MULTA,
 DIAS_PRUEBA_EMPRESARIO = 7
 # Reutilizamos la lógica validada del orquestador (scraper + ingesta + dedup).
 from run_scraper import (procesar_contribuyente, procesar_sunafil, log,
-                         FRESCURA_HORAS_DEFAULT)
+                         FRESCURA_HORAS_DEFAULT, SCRAPE_TIMEOUT_SEG)
 from cifrado import descifrar_clave_sol
 # Login-only para "Comprobar conexión" (reusa el login del scraper, no lo toca).
 from validar_login import comprobar_conexion_sync
@@ -75,8 +77,12 @@ INTERVALO_SEGUNDOS = int(os.getenv("WORKER_INTERVALO_SEG", "90"))
 FRESCURA_HORAS = int(os.getenv("WORKER_FRESCURA_HORAS", str(FRESCURA_HORAS_DEFAULT)))
 # AISLAMIENTO POR RUC: tiempo máximo TOTAL por contribuyente. Si se cuelga o se
 # pasa, se registra "no se pudo leer", se sigue con el siguiente — un RUC NUNCA
-# detiene el ciclo (incidente 27/10). Default 3 min.
-RUC_TIMEOUT_SEG = int(os.getenv("WORKER_RUC_TIMEOUT_SEG", "180"))
+# detiene el ciclo (incidente 27/10). Desde feat/scrape-subproceso el corte REAL
+# lo hace el subproceso (SCRAPE_TIMEOUT_SEG mata Chromium por grupo); este
+# wait_for es GUARDA secundaria, con +30s de margen para no pre-emptarlo (si lo
+# pre-empta igual no hay fuga: el hilo retorna en cuanto el subproceso muere).
+RUC_TIMEOUT_SEG = int(os.getenv("WORKER_RUC_TIMEOUT_SEG",
+                                str(SCRAPE_TIMEOUT_SEG + 30)))
 
 # RED DE SEGURIDAD contra la DEGRADACIÓN del worker (incidente 02/12: fuga de
 # hilos → "can't start new thread" cada 90s, proceso "vivo" pero sin trabajar).
@@ -731,9 +737,12 @@ async def ciclo() -> None:
     """Un ciclo: primero solicitudes manuales (prioridad), luego frescura."""
     inicio = ahora_lima()
     # MEDICIÓN de la fuga: hilos vivos al arrancar el ciclo. Si crece ciclo a
-    # ciclo, hay navegadores/hilos que no se soltaron (ver MAX_HILOS).
+    # ciclo, hay navegadores/hilos que no se soltaron (ver MAX_HILOS). Además la
+    # RAM del CONTENEDOR (cgroup): incluye a los Chromium (ahora subprocesos), así
+    # que si uno se cuelga por memoria se ve aquí (incidente 02/12).
     hilos = threading.active_count()
-    log(f"Ciclo: inicio (hilos activos={hilos}).")
+    ram = recursos.memoria_texto()
+    log(f"Ciclo: inicio (hilos activos={hilos}" + (f" · {ram}" if ram else "") + ").")
     async with get_session() as session:
         # Validaciones, solicitudes manuales y recordatorios: SIEMPRE (los
         # recordatorios solo disparan en sus horarios 8/12/17).
