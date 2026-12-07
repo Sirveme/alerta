@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from collections import defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -76,6 +77,18 @@ FRESCURA_HORAS = int(os.getenv("WORKER_FRESCURA_HORAS", str(FRESCURA_HORAS_DEFAU
 # pasa, se registra "no se pudo leer", se sigue con el siguiente — un RUC NUNCA
 # detiene el ciclo (incidente 27/10). Default 3 min.
 RUC_TIMEOUT_SEG = int(os.getenv("WORKER_RUC_TIMEOUT_SEG", "180"))
+
+# RED DE SEGURIDAD contra la DEGRADACIÓN del worker (incidente 02/12: fuga de
+# hilos → "can't start new thread" cada 90s, proceso "vivo" pero sin trabajar).
+# Causa raíz: asyncio.wait_for() cancela la corrutina pero NO mata el hilo de
+# to_thread; si un scrapeo se cuelga pasado RUC_TIMEOUT_SEG, su hilo (con el
+# navegador Playwright) queda VIVO y nunca llega al finally que cierra Chromium.
+# Ciclo a ciclo se acumulan hilos/procesos hasta reventar. Un timeout NO hace
+# fallar el ciclo (cuenta como 'timeout'), por eso además del contador de ciclos
+# con error vigilamos el Nº de HILOS. Si cualquiera de los dos se dispara, el
+# proceso SALE con código !=0 para que Railway lo reinicie LIMPIO.
+MAX_CICLOS_ERROR = int(os.getenv("WORKER_MAX_CICLOS_ERROR", "3"))
+MAX_HILOS = int(os.getenv("WORKER_MAX_HILOS", "40"))
 
 # Ventana NOCTURNA de lectura (zAlerta-12 P1.a): la conexión a SUNAT es mejor de
 # noche. El ciclo de FONDO (scrapeo masivo) solo corre dentro de esta franja
@@ -258,9 +271,12 @@ async def _procesar_ruc_aislado(session, contrib, forzar: bool,
 
 async def _actualizar_latido(session, inicio_at, rucs_total: int,
                              rucs_ok: int, rucs_fallo: int,
-                             rucs_timeout: int) -> None:
+                             rucs_timeout: int, hilos: int = 0) -> None:
     """Sella el fin de un ciclo COMPLETO en worker_estado (latido). El vigilante
-    externo y el panel leen esto. Nunca rompe el ciclo si falla."""
+    externo y el panel leen esto. Nunca rompe el ciclo si falla.
+
+    `hilos` (threading.active_count()) se guarda en detalle_json para seguir la
+    fuga, y un ciclo OK LIMPIA el último error (señal de salud para el vigilante)."""
     try:
         est = await session.get(WorkerEstado, "singleton")
         if est is None:
@@ -273,6 +289,7 @@ async def _actualizar_latido(session, inicio_at, rucs_total: int,
         est.rucs_ok = rucs_ok
         est.rucs_fallo = rucs_fallo
         est.rucs_timeout = rucs_timeout
+        est.detalle_json = {"hilos_activos": hilos, "ultimo_error": None}
         est.actualizado_at = ahora
         await session.commit()
     except Exception as e:
@@ -281,6 +298,31 @@ async def _actualizar_latido(session, inicio_at, rucs_total: int,
             await session.rollback()
         except Exception:
             pass
+
+
+async def _registrar_incidente(motivo: str, hilos: int,
+                               ciclos_error: int) -> None:
+    """Guarda en worker_estado.detalle_json la CAUSA del problema (último error +
+    Nº de hilos) para que el vigilante la muestre, SIN tocar ultimo_ciclo_ok_at
+    (el ciclo NO completó → el latido sigue viejo y el vigilante lo detecta).
+    Usa su PROPIA sesión y nunca relanza: asyncpg es async (no abre hilos del SO),
+    así que esto funciona aun bajo 'can't start new thread'."""
+    try:
+        async with get_session() as session:
+            est = await session.get(WorkerEstado, "singleton")
+            if est is None:
+                est = WorkerEstado(id="singleton")
+                session.add(est)
+            est.detalle_json = {
+                "ultimo_error": (motivo or "")[:500],
+                "ultimo_error_at": ahora_lima().isoformat(),
+                "hilos_activos": hilos,
+                "ciclos_error_consecutivos": ciclos_error,
+            }
+            est.actualizado_at = ahora_lima()
+            await session.commit()
+    except Exception as e:
+        log(f"no pude registrar incidente en worker_estado (sigo): {e}", "WARN")
 
 
 async def _procesar_solicitudes_manuales(session) -> int:
@@ -688,6 +730,10 @@ async def _enviar_push_agrupado(session) -> int:
 async def ciclo() -> None:
     """Un ciclo: primero solicitudes manuales (prioridad), luego frescura."""
     inicio = ahora_lima()
+    # MEDICIÓN de la fuga: hilos vivos al arrancar el ciclo. Si crece ciclo a
+    # ciclo, hay navegadores/hilos que no se soltaron (ver MAX_HILOS).
+    hilos = threading.active_count()
+    log(f"Ciclo: inicio (hilos activos={hilos}).")
     async with get_session() as session:
         # Validaciones, solicitudes manuales y recordatorios: SIEMPRE (los
         # recordatorios solo disparan en sus horarios 8/12/17).
@@ -708,18 +754,45 @@ async def ciclo() -> None:
         await _enviar_push_agrupado(session)
         # LATIDO: sella el fin de un ciclo completo (lo vigila el watchdog externo).
         await _actualizar_latido(session, inicio, c["total"], c["ok"],
-                                 c["fallo"], c["timeout"])
+                                 c["fallo"], c["timeout"], hilos=hilos)
 
 
 async def main() -> None:
     log("═══ alerta.pe — worker de scraping (Playwright) ═══")
-    log(f"Intervalo: {INTERVALO_SEGUNDOS}s · Frescura fondo: {FRESCURA_HORAS}h")
+    log(f"Intervalo: {INTERVALO_SEGUNDOS}s · Frescura fondo: {FRESCURA_HORAS}h · "
+        f"Red de seguridad: exit(1) si {MAX_CICLOS_ERROR} ciclos con error "
+        f"seguidos o hilos > {MAX_HILOS}.")
+    ciclos_error = 0
     while True:
         try:
             await ciclo()
+            ciclos_error = 0                       # ciclo OK → corta la racha
         except Exception as e:
-            # Un fallo de ciclo NUNCA debe matar al worker.
-            log(f"Error en el ciclo (continúo): {e}", "ERROR")
+            # Un fallo de ciclo NO mata al worker… salvo que se repita (abajo).
+            ciclos_error += 1
+            hilos = threading.active_count()
+            log(f"Error en el ciclo {ciclos_error}/{MAX_CICLOS_ERROR} "
+                f"(hilos={hilos}; continúo): {e}", "ERROR")
+            await _registrar_incidente(f"ciclo: {e}", hilos, ciclos_error)
+            if ciclos_error >= MAX_CICLOS_ERROR:
+                await _registrar_incidente(
+                    f"SALIDA exit(1): {ciclos_error} ciclos con error seguidos. "
+                    f"Último: {e}", hilos, ciclos_error)
+                log(f"RED DE SEGURIDAD: {ciclos_error} ciclos con error seguidos. "
+                    f"Salgo con exit(1) para que Railway reinicie limpio.", "ERROR")
+                os._exit(1)
+        # Chequeo de FUGA DE HILOS al margen de si el ciclo erró: un timeout deja
+        # el hilo del navegador vivo SIN reventar el ciclo, así que la acumulación
+        # no la ve el contador de errores — la ve este umbral.
+        hilos = threading.active_count()
+        if hilos > MAX_HILOS:
+            await _registrar_incidente(
+                f"SALIDA exit(1): {hilos} hilos activos (umbral {MAX_HILOS}); "
+                f"fuga de navegadores Playwright tras timeouts.",
+                hilos, ciclos_error)
+            log(f"RED DE SEGURIDAD: {hilos} hilos activos > umbral {MAX_HILOS}. "
+                f"Salgo con exit(1) para que Railway reinicie limpio.", "ERROR")
+            os._exit(1)
         await asyncio.sleep(INTERVALO_SEGUNDOS)
 
 

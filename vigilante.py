@@ -119,6 +119,18 @@ async def _chequear_una_vez() -> bool:
         if sano:
             log(f"OK · último ciclo completo hace {edad_h:.1f}h "
                 f"(umbral {UMBRAL_HORAS}h).")
+            # ¿Veníamos de una caída AVISADA? → avisar la RECUPERACIÓN una vez y
+            # limpiar el flag (que es, a la vez, el anti-spam de la caída).
+            if est is not None and est.ultima_alerta_caido_at is not None:
+                texto = (f"✅ alerta.pe · WORKER RECUPERADO\n"
+                         f"El worker volvió a completar ciclos (último hace "
+                         f"{edad_h:.1f}h). Hora Lima: "
+                         f"{ahora.strftime('%d/%m/%Y %H:%M')}.")
+                log("WORKER RECUPERADO — avisando y limpiando el flag.", "OK")
+                _enviar_telegram(texto)
+                _enviar_correo("✅ alerta.pe — worker recuperado", texto)
+                est.ultima_alerta_caido_at = None
+                await session.commit()
             return True
 
         # Caído: respetar cooldown para no spamear.
@@ -130,9 +142,26 @@ async def _chequear_una_vez() -> bool:
 
         detalle = ("nunca completó un ciclo" if edad_h is None
                    else f"último ciclo completo hace {edad_h:.1f}h")
+        # CAUSA: el worker deja su último error y el Nº de hilos en detalle_json.
+        # Mostrarla en la alerta ahorra entrar a Railway a adivinar (02/12).
+        causa = ""
+        dj = est.detalle_json if (est is not None
+                                  and isinstance(est.detalle_json, dict)) else {}
+        err = dj.get("ultimo_error")
+        hilos = dj.get("hilos_activos")
+        err_at = dj.get("ultimo_error_at")
+        partes = []
+        if err:
+            partes.append(f"Último error: {_mask(str(err))}")
+        if hilos is not None:
+            partes.append(f"Hilos activos: {hilos}")
+        if err_at:
+            partes.append(f"Registrado: {err_at}")
+        if partes:
+            causa = "\nCausa probable → " + " · ".join(partes)
         texto = (f"🚨 alerta.pe · WORKER DETENIDO\n"
                  f"El worker de scraping no completa un ciclo ({detalle}; "
-                 f"umbral {UMBRAL_HORAS}h).\n"
+                 f"umbral {UMBRAL_HORAS}h).{causa}\n"
                  f"Revisa el servicio alertape-worker en Railway "
                  f"(¿running? ¿último deploy? ¿traceback de arranque?). "
                  f"Hora Lima: {ahora.strftime('%d/%m/%Y %H:%M')}.")

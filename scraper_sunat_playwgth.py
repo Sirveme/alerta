@@ -1371,8 +1371,14 @@ def scrapear_ruc(cfg: SunatConfig, conocidos: set | None = None,
                 f"{' [LÍMITE alcanzado]' if ctrl['limite_alcanzado'] else ''}.", "OK")
 
         finally:
-            contexto.close()
-            navegador.close()
+            # Cierre BLINDADO (fuga 02/12): si contexto.close() se cuelga o
+            # revienta, igual intentamos navegador.close() —lo importante es
+            # MATAR el Chromium para no acumular procesos/hilos tras un timeout—.
+            for _cerrar in (contexto.close, navegador.close):
+                try:
+                    _cerrar()
+                except Exception:
+                    pass
 
     return resultado
 
